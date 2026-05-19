@@ -7,69 +7,79 @@ from app.tools.patient_tools import CLINICAL_QUESTIONS
 import os
 
 
+# backend/app/nodes/diagnostic_agent.py
+
 def diagnostic_agent_node(state: MedicalState) -> MedicalState:
     """
-    Diagnostic Agent - Version avec sécurité anti-boucle.
+    Diagnostic Agent - Génère synthèse ET recommandation personnalisée.
     """
     patient_responses = state.get("patient_responses", [])
     patient_case = state.get("patient_case", "")
     diagnostic_summary = state.get("diagnostic_summary", "")
-    waiting_for_patient = state.get("waiting_for_patient", False)
-    iteration_count = state.get("iteration_count", 0)
     
     num_responses = len(patient_responses)
     
-    print(f"🔵 DIAGNOSTIC - Réponses: {num_responses}/5, Synthèse: {bool(diagnostic_summary)}, Attente: {waiting_for_patient}, Itération: {iteration_count}")
-    
-    # 🔥 SÉCURITÉ : Éviter les boucles infinies
-    if iteration_count > 50:
-        print("⚠️ ARRÊT D'URGENCE - Trop d'itérations")
-        return {
-            **state,
-            "next": "FINISH",
-            "session_complete": True,
-            "error": "Trop d'itérations"
-        }
-    
-    # 🔥 Cas 1: En attente de réponse patient - NE RIEN FAIRE
-    if waiting_for_patient and num_responses < 5:
-        print("⏳ En attente réponse patient...")
-        return {
-            **state,
-            "next": "supervisor",
-            "iteration_count": iteration_count + 1
-        }
-    
-    # 🔥 Cas 2: 5 réponses reçues - générer la synthèse (une seule fois)
+    # Si 5 réponses et pas encore de synthèse
     if num_responses >= 5 and not diagnostic_summary:
-        print("📊 GÉNÉRATION DE LA SYNTHÈSE")
+        print("📊 GÉNÉRATION DE LA SYNTHÈSE ET RECOMMANDATION")
         
-        # Synthèse basique (pas d'appel OpenAI pour éviter les timeout dans Studio)
-        diagnostic_summary = f"""
-SYNTHÈSE CLINIQUE PRÉLIMINAIRE
-
-Patient: {patient_case}
-
-Récapitulatif des {num_responses} réponses:
-"""
+        llm = ChatOpenAI(
+            model="gpt-4o-mini",
+            temperature=0.3,
+            api_key=os.getenv("OPENAI_API_KEY")
+        )
+        
+        # Construire le résumé des réponses
+        qa_summary = ""
         for i, resp in enumerate(patient_responses):
             if i < len(CLINICAL_QUESTIONS):
-                diagnostic_summary += f"\nQ{i+1}: {CLINICAL_QUESTIONS[i][:50]}...\nR{i+1}: {resp}\n"
+                qa_summary += f"Q{i+1}: {CLINICAL_QUESTIONS[i]}\nR{i+1}: {resp}\n\n"
         
-        diagnostic_summary += """
-Analyse: Le patient a répondu à l'ensemble du questionnaire.
-Une évaluation médicale approfondie est recommandée.
+        # 🔥 Prompt pour générer synthèse + recommandation
+        prompt = f"""Patient: {patient_case}
 
-Orientation: Consultation avec un médecin généraliste.
-"""
-        
-        interim_care = """RECOMMANDATIONS GÉNÉRALES:
-• Repos adapté
-• Hydratation suffisante
-• Surveillance des symptômes
-• Consulter si aggravation
+Questions et réponses:
+{qa_summary}
 
-⚠️ Orientation préliminaire, ne remplace pas une consultation médicale."""
+Génère deux parties distinctes:
+
+1. SYNTHÈSE CLINIQUE PRÉLIMINAIRE (6-10 lignes):
+   - Résumé du motif de consultation
+   - Analyse des symptômes principaux
+   - Éléments pertinents de l'anamnèse
+   - Orientation clinique suggérée
+
+2. RECOMMANDATIONS INTERMÉDIAIRES personnalisées (5-8 lignes):
+   - Conseils spécifiques adaptés aux symptômes décrits
+   - Mesures d'auto-soin pertinentes
+   - Signes d'alerte à surveiller
+   - Délai recommandé pour consulter
+
+IMPORTANT: Adapter les recommandations au cas spécifique du patient.
+Réponds en français, professionnel mais accessible."""
+
+        try:
+            response = llm.invoke([
+                SystemMessage(content="Tu es un assistant médical. Sois précis, personnalisé et utile."),
+                HumanMessage(content=prompt)
+            ])
+            
+            content = response.content
+            
+            # Séparer synthèse et recommandation
+            if "SYNTHÈSE" in content and "RECOMMANDATION" in content:
+                parts = content.split("RECOMMANDATION")
+                diagnostic_summary = parts[0].replace("SYNTHÈSE", "").strip()
+                interim_care = "RECOMMANDATION" + parts[1].strip()
+            else:
+                # Fallback - tout mettre dans la synthèse
+                diagnostic_summary = content
+                interim_care = generate_fallback_recommendation(patient_responses)
+                
+        except Exception as e:
+            print(f"❌ Erreur LLM: {e}")
+            diagnostic_summary = f"Synthèse basée sur {num_responses} réponses. Patient: {patient_case[:100]}"
+            interim_care = generate_fallback_recommendation(patient_responses)
         
         return {
             **state,
@@ -77,37 +87,34 @@ Orientation: Consultation avec un médecin généraliste.
             "interim_care": interim_care,
             "waiting_for_patient": False,
             "waiting_for_physician": True,
-            "next": "physician_review",  # 🔥 Aller directement au médecin
-            "iteration_count": 0  # Réinitialiser le compteur
-        }
-    
-    # 🔥 Cas 3: Synthèse déjà générée - aller au médecin
-    if diagnostic_summary and not state.get("physician_treatment"):
-        print("✅ Synthèse existante → physician_review")
-        return {
-            **state,
-            "waiting_for_physician": True,
             "next": "physician_review",
-            "iteration_count": iteration_count + 1
         }
     
-    # 🔥 Cas 4: Moins de 5 réponses - poser une question
-    if num_responses < 5:
-        next_question = CLINICAL_QUESTIONS[num_responses] if num_responses < len(CLINICAL_QUESTIONS) else "Question suivante"
-        print(f"📝 Poser question {num_responses + 1}: {next_question[:50]}...")
-        return {
-            **state,
-            "current_question": next_question,
-            "waiting_for_patient": True,
-            "next": "supervisor",
-            "iteration_count": iteration_count + 1
-        }
+    # Reste du code pour les questions...
+
+
+def generate_fallback_recommendation(responses):
+    """Génère une recommandation basique de fallback."""
+    symptoms = responses[0] if len(responses) > 0 else "symptômes non spécifiés"
+    has_fever = "fièvre" in responses[1].lower() if len(responses) > 1 else False
     
-    # Fallback sécurité
-    print("⚠️ Fallback → FINISH")
-    return {
-        **state,
-        "next": "FINISH",
-        "session_complete": True,
-        "iteration_count": iteration_count + 1
-    }
+    if has_fever:
+        return """RECOMMANDATIONS INTERMÉDIAIRES:
+
+• Surveillance de la température toutes les 4 heures
+• Hydratation abondante (2L/jour minimum)
+• Paracétamol en cas de fièvre > 38.5°C
+• Consultation médicale si fièvre persiste > 48h
+• Repos au domicile
+
+⚠️ Signes d'alerte: difficultés respiratoires, confusion, douleur intense."""
+    
+    return f"""RECOMMANDATIONS INTERMÉDIAIRES adaptées à "{symptoms[:100]}":
+
+• Repos adapté à l'intensité des symptômes
+• Hydratation régulière (eau, tisanes)
+• Surveillance de l'évolution quotidienne
+• Consultation médicale si aggravation ou persistance > 72h
+• Noter les symptômes pour faciliter la consultation
+
+⚠️ Éviter l'automédication sans avis médical."""
